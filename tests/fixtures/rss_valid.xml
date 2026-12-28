@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Example Tech Feed</title>
+    <link>https://example.com/</link>
+    <description>Technology updates</description>
+    <item>
+      <title>Python 3.13 Released</title>
+      <link>https://example.com/articles/python-3-13</link>
+      <description>&lt;p&gt;A &lt;b&gt;major&lt;/b&gt; release with performance improvements and cleaner error messages.&lt;/p&gt;</description>
+      <pubDate>Mon, 21 Dec 2026 10:30:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>Relative Path Story</title>
+      <link>/articles/relative-story</link>
+      <description>This item uses a relative URL and a very long summary that exceeds the maximum length limit so we can verify that full articles are never stored and summaries are always cleanly truncated at word boundaries without breaking the layout.</description>
+      <pubDate>Sun, 20 Dec 2026 08:00:00 +0000</pubDate>
+    </item>
+  </channel>
+</rss>

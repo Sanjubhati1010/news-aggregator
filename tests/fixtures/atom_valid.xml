@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Example Science Atom</title>
+  <link href="https://science.example.org/" />
+  <updated>2026-12-22T12:00:00Z</updated>
+  <entry>
+    <title>New Exoplanet Discovered</title>
+    <link href="https://science.example.org/exoplanet-2026" />
+    <id>urn:uuid:1225c695-cfb8-4ebb-aaaa-80da344efa6a</id>
+    <updated>2026-12-22T11:45:00Z</updated>
+    <summary>Astronomers confirmed a temperate rocky exoplanet orbiting a nearby star.</summary>
+  </entry>
+</feed>

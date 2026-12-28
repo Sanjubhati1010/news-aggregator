@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Untrusted Feed</title>
+    <link>https://untrusted.example.com/</link>
+    <item>
+      <title>Alert &lt;script&gt;alert('xss')&lt;/script&gt;Headline</title>
+      <link>https://untrusted.example.com/safe-link</link>
+      <description><![CDATA[<p>Safe text</p><script>evil()</script><img src="x" onerror="alert(1)" />&lt;iframe src="https://evil.com"&gt;bad&lt;/iframe&gt;]]></description>
+    </item>
+    <item>
+      <title>Dangerous Link Item</title>
+      <link>javascript:alert('xss')</link>
+      <description>Should be skipped because the URL scheme is unsafe.</description>
+    </item>
+    <item>
+      <title>   </title>
+      <link>https://untrusted.example.com/missing-title</link>
+      <description>Should be skipped because title is blank.</description>
+    </item>
+  </channel>
+</rss>
