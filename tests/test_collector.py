@@ -12,9 +12,11 @@ import pytest
 from collector import (
     FeedSource,
     collect_feeds,
+    deduplicate_articles,
     load_sources,
     normalize_article_url,
     parse_feed,
+    parse_feed_with_stats,
     parse_published_at,
     run_collector,
     sanitize_text,
@@ -108,7 +110,82 @@ def test_normalize_article_url_allows_http_https_and_rejects_unsafe_schemes() ->
     assert normalize_article_url("http://other.org/a", base) == "http://other.org/a"
     assert normalize_article_url("javascript:alert(1)", base) is None
     assert normalize_article_url("data:text/html,hi", base) is None
+    assert normalize_article_url("https://example.com/bad space", base) is None
+    assert normalize_article_url("https://[invalid-host/post", base) is None
     assert normalize_article_url("   ", base) is None
+
+
+def test_normalize_article_url_strips_tracking_and_fragment_without_reencoding() -> None:
+    base = "https://news.example.com/rss.xml"
+    raw = (
+        "https://NEWS.Example.COM/article?"
+        "id=42&utm_source=newsletter&slug=hello%20world&tag=a+b"
+        "&at_medium=RSS&at_campaign=rss&fbclid=fb123&gclid=g456#section-2"
+    )
+    cleaned = normalize_article_url(raw, base)
+    assert cleaned == "https://news.example.com/article?id=42&slug=hello%20world&tag=a+b"
+
+    bbc_raw = "https://www.bbc.co.uk/news/world-123?at_medium=RSS&at_campaign=rss"
+    assert normalize_article_url(bbc_raw, base) == "https://www.bbc.co.uk/news/world-123"
+
+
+def test_parse_feed_with_stats_cleans_html_links_skips_bad_items_and_deduplicates() -> None:
+    xml_bytes = (FIXTURES_DIR / "rss_cleanup_and_dupes.xml").read_bytes()
+    src = _source("Sample Feed", "https://news.example.com/rss.xml")
+
+    articles, links_cleaned, skipped_items, duplicates_removed = parse_feed_with_stats(
+        xml_bytes,
+        src,
+    )
+
+    assert len(articles) == 2
+    assert links_cleaned == 3
+    assert skipped_items == 4
+    assert duplicates_removed == 1
+
+    assert articles[0].title == "Startup Raises Series A Funding"
+    assert articles[0].summary == "First clean summary."
+    assert articles[0].link == "https://news.example.com/story?id=42&slug=hello%20world"
+    assert articles[1].link == "https://www.bbc.co.uk/news/world-123"
+
+
+def test_deduplicate_articles_preserves_first_seen_order() -> None:
+    xml_bytes = (FIXTURES_DIR / "rss_valid.xml").read_bytes()
+    articles = parse_feed(xml_bytes, _source("A", "https://example.com/rss.xml"))
+    duplicated = articles + [articles[0]]
+    unique, removed = deduplicate_articles(duplicated)
+    assert removed == 1
+    assert len(unique) == 2
+
+
+async def test_run_collector_deduplicates_across_saved_sample_feeds(tmp_path: Path) -> None:
+    sample_xml = (FIXTURES_DIR / "rss_cleanup_and_dupes.xml").read_bytes()
+    sources_path = tmp_path / "sources.json"
+    sources_path.write_text(
+        json.dumps(
+            [
+                {"name": "Feed One", "url": "https://one.example.com/rss.xml", "enabled": True},
+                {"name": "Feed Two", "url": "https://two.example.com/rss.xml", "enabled": True},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    output_path = tmp_path / "output" / "news.json"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sample_xml)
+
+    results = await run_collector(
+        sources_path=sources_path,
+        output_path=output_path,
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert len(results) == 2
+    saved = json.loads(output_path.read_text(encoding="utf-8"))
+    # Both feeds have the same 2 cleaned URLs, so cross-feed deduplication keeps only 2 items.
+    assert len(saved) == 2
+    assert saved[0]["source"] == "Feed One"
 
 
 def test_parse_feed_rss_valid() -> None:

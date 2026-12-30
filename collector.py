@@ -17,7 +17,7 @@ from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import feedparser
 import httpx
@@ -32,6 +32,7 @@ DEFAULT_SUMMARY_MAX_LENGTH = int(os.getenv("SUMMARY_MAX_LENGTH", "280"))
 
 _USER_AGENT = "NewsAggregator/0.2 (+https://github.com/example/news-aggregator)"
 _ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+_TRACKING_PARAMS = frozenset({"at_medium", "at_campaign", "fbclid", "gclid"})
 _IGNORED_HTML_TAGS = frozenset({"script", "style", "noscript", "iframe", "svg", "object", "embed"})
 _BLOCK_HTML_TAGS = frozenset(
     {"p", "div", "br", "li", "tr", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6"}
@@ -80,6 +81,9 @@ class FeedResult:
     feed_url: str
     articles: list[Article] = field(default_factory=list)
     error: str | None = None
+    links_cleaned: int = 0
+    skipped_items: int = 0
+    duplicates_removed: int = 0
 
     @property
     def ok(self) -> bool:
@@ -197,19 +201,50 @@ def truncate_summary(text: str, max_length: int = DEFAULT_SUMMARY_MAX_LENGTH) ->
     return f"{trimmed}..."
 
 
+def _strip_tracking_query(query: str) -> str:
+    """Drop tracking parameters without re-encoding remaining query pairs."""
+    if not query:
+        return ""
+
+    kept_pairs: list[str] = []
+    for pair in query.split("&"):
+        if not pair:
+            continue
+        key = pair.split("=", 1)[0].strip().lower()
+        if key.startswith("utm_") or key in _TRACKING_PARAMS:
+            continue
+        kept_pairs.append(pair)
+    return "&".join(kept_pairs)
+
+
 def normalize_article_url(raw_url: str | None, base_url: str) -> str | None:
-    """Resolve relative links and allow only http/https URLs."""
+    """Resolve relative links, strip tracking params/fragments, and allow http/https only."""
     if not raw_url:
         return None
     candidate = raw_url.strip()
-    if not candidate:
+    if not candidate or any(ch.isspace() for ch in candidate):
         return None
 
-    resolved = urljoin(base_url, candidate)
-    parsed = urlparse(resolved)
+    try:
+        resolved = urljoin(base_url, candidate)
+        parsed = urlparse(resolved)
+    except ValueError:
+        return None
+
     if parsed.scheme.lower() not in _ALLOWED_URL_SCHEMES or not parsed.netloc:
         return None
-    return resolved
+
+    cleaned_query = _strip_tracking_query(parsed.query)
+    return urlunparse(
+        (
+            parsed.scheme.lower(),
+            parsed.netloc.lower(),
+            parsed.path,
+            parsed.params,
+            cleaned_query,
+            "",
+        )
+    )
 
 
 def parse_published_at(entry: Any) -> str | None:
@@ -265,30 +300,65 @@ def _extract_raw_summary(entry: Any) -> str:
     return ""
 
 
-def parse_feed(
+def deduplicate_articles(articles: list[Article]) -> tuple[list[Article], int]:
+    """Keep first article per unique link while preserving order."""
+    unique: list[Article] = []
+    seen_links: set[str] = set()
+    removed = 0
+
+    for article in articles:
+        if article.link in seen_links:
+            removed += 1
+            continue
+        seen_links.add(article.link)
+        unique.append(article)
+
+    return unique, removed
+
+
+def _has_tracking_or_fragment(raw_url: str, base_url: str) -> bool:
+    """Return True if raw_url carried a fragment or tracking query parameter."""
+    try:
+        parsed = urlparse(urljoin(base_url, raw_url.strip()))
+    except ValueError:
+        return False
+    if parsed.fragment:
+        return True
+    return parsed.query != _strip_tracking_query(parsed.query)
+
+
+def parse_feed_with_stats(
     raw_content: str | bytes,
     source: FeedSource,
     *,
     summary_max_length: int = DEFAULT_SUMMARY_MAX_LENGTH,
-) -> list[Article]:
-    """Parse RSS/Atom bytes or text into sanitized Article objects."""
+) -> tuple[list[Article], int, int, int]:
+    """Parse feed and return (articles, links_cleaned, skipped_items, duplicates_removed)."""
     parsed = feedparser.parse(raw_content)
     entries = parsed.get("entries", [])
 
     if parsed.get("bozo") and not entries:
         raise ValueError(f"Malformed feed XML: {parsed.get('bozo_exception')}")
 
-    articles: list[Article] = []
+    raw_articles: list[Article] = []
+    links_cleaned = 0
+    skipped_items = 0
+
     for entry in entries:
         title = sanitize_text(entry.get("title"))
-        link = normalize_article_url(entry.get("link"), source.url)
+        raw_link = entry.get("link")
+        link = normalize_article_url(raw_link, source.url)
         if not title or not link:
+            skipped_items += 1
             continue
+
+        if isinstance(raw_link, str) and _has_tracking_or_fragment(raw_link, source.url):
+            links_cleaned += 1
 
         cleaned_summary = strip_boilerplate_summary(sanitize_text(_extract_raw_summary(entry)))
         short_summary = truncate_summary(cleaned_summary, summary_max_length)
 
-        articles.append(
+        raw_articles.append(
             Article(
                 title=title,
                 link=link,
@@ -298,6 +368,22 @@ def parse_feed(
             )
         )
 
+    articles, duplicates_removed = deduplicate_articles(raw_articles)
+    return articles, links_cleaned, skipped_items, duplicates_removed
+
+
+def parse_feed(
+    raw_content: str | bytes,
+    source: FeedSource,
+    *,
+    summary_max_length: int = DEFAULT_SUMMARY_MAX_LENGTH,
+) -> list[Article]:
+    """Parse RSS/Atom bytes or text into sanitized, deduplicated Article objects."""
+    articles, _, _, _ = parse_feed_with_stats(
+        raw_content,
+        source,
+        summary_max_length=summary_max_length,
+    )
     return articles
 
 
@@ -311,12 +397,19 @@ async def fetch_feed(
     try:
         response = await client.get(source.url)
         response.raise_for_status()
-        articles = parse_feed(
+        articles, links_cleaned, skipped_items, duplicates_removed = parse_feed_with_stats(
             response.content,
             source,
             summary_max_length=summary_max_length,
         )
-        return FeedResult(source_name=source.name, feed_url=source.url, articles=articles)
+        return FeedResult(
+            source_name=source.name,
+            feed_url=source.url,
+            articles=articles,
+            links_cleaned=links_cleaned,
+            skipped_items=skipped_items,
+            duplicates_removed=duplicates_removed,
+        )
     except httpx.TimeoutException:
         logger.warning("Timed out fetching %s (%s)", source.name, source.url)
         return FeedResult(source_name=source.name, feed_url=source.url, error="Request timed out")
@@ -400,7 +493,8 @@ async def run_collector(
         transport=transport,
     )
     all_articles = [article for result in results for article in result.articles]
-    save_news(all_articles, output_path)
+    unique_articles, _ = deduplicate_articles(all_articles)
+    save_news(unique_articles, output_path)
     return results
 
 
@@ -414,14 +508,27 @@ def main() -> None:
         sys.stdout.reconfigure(encoding="utf-8")
 
     results = asyncio.run(run_collector())
-    total = 0
+    saved_articles = json.loads(DEFAULT_OUTPUT_PATH.read_text(encoding="utf-8"))
+    raw_total = sum(len(result.articles) for result in results)
+    cross_feed_dupes = raw_total - len(saved_articles)
+    total_cleaned = sum(result.links_cleaned for result in results)
+    total_skipped = sum(result.skipped_items for result in results)
+    total_feed_dupes = sum(result.duplicates_removed for result in results)
+
     for result in results:
         count = len(result.articles)
-        total += count
         status = "OK" if result.ok else f"ERROR ({result.error})"
-        print(f"- {result.source_name}: {count} items [{status}]")
+        print(
+            f"- {result.source_name}: {count} items [{status}] "
+            f"(cleaned={result.links_cleaned}, skipped={result.skipped_items}, "
+            f"dupes={result.duplicates_removed})"
+        )
 
-    print(f"\nSaved {total} total articles to {DEFAULT_OUTPUT_PATH.as_posix()}")
+    print(
+        f"\nSaved {len(saved_articles)} unique articles to {DEFAULT_OUTPUT_PATH.as_posix()} "
+        f"(links_cleaned={total_cleaned}, skipped={total_skipped}, "
+        f"duplicates_removed={total_feed_dupes + cross_feed_dupes})"
+    )
 
 
 if __name__ == "__main__":

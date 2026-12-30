@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Cleanup and Deduplication Sample Feed</title>
+    <link>https://news.example.com/</link>
+    <item>
+      <title>&lt;b&gt;Startup&lt;/b&gt; Raises &lt;em&gt;Series A&lt;/em&gt; Funding</title>
+      <link>https://news.example.com/story?id=42&amp;utm_source=rss&amp;slug=hello%20world&amp;fbclid=abc#top</link>
+      <description>&lt;p&gt;First &lt;a href="https://news.example.com"&gt;clean&lt;/a&gt; summary.&lt;/p&gt;</description>
+      <pubDate>Wed, 30 Dec 2026 10:00:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>Duplicate Story With Different Tracking</title>
+      <link>https://news.example.com/story?utm_medium=social&amp;id=42&amp;slug=hello%20world&amp;gclid=xyz&amp;at_medium=RSS&amp;at_campaign=rss#comments</link>
+      <description>Should be removed as duplicate because cleaned link matches item 1.</description>
+      <pubDate>Wed, 30 Dec 2026 10:05:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>BBC Style Tracked Article</title>
+      <link>https://www.bbc.co.uk/news/world-123?at_medium=RSS&amp;at_campaign=rss#main-content</link>
+      <description>Clean BBC summary.</description>
+      <pubDate>Wed, 30 Dec 2026 11:00:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>&lt;script&gt;alert(1)&lt;/script&gt;</title>
+      <link>https://news.example.com/empty-title-after-strip</link>
+      <description>Skipped because title is empty after stripping HTML/script.</description>
+    </item>
+    <item>
+      <title>Bad Scheme Link</title>
+      <link>mailto:editor@example.com</link>
+      <description>Skipped because scheme is not http/https.</description>
+    </item>
+    <item>
+      <title>Malformed Host Link</title>
+      <link>https://[invalid-host/article</link>
+      <description>Skipped because URL is malformed.</description>
+    </item>
+    <item>
+      <title>Whitespace Link</title>
+      <link>https://news.example.com/has space</link>
+      <description>Skipped because URL contains whitespace.</description>
+    </item>
+  </channel>
+</rss>
