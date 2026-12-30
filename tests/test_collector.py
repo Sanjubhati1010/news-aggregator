@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from collector import (
+    DEFAULT_USER_AGENT,
     FeedSource,
     collect_feeds,
     deduplicate_articles,
@@ -18,12 +19,28 @@ from collector import (
     parse_feed,
     parse_feed_with_stats,
     parse_published_at,
+    parse_robots_txt,
     run_collector,
     sanitize_text,
     truncate_summary,
 )
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
+
+
+class _FakeClock:
+    """Deterministic monotonic clock + async sleep recorder for zero-sleep tests."""
+
+    def __init__(self) -> None:
+        self.now = 100.0
+        self.sleeps: list[float] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
 
 
 def _source(name: str, url: str, category: str = "tech", enabled: bool = True) -> FeedSource:
@@ -171,14 +188,19 @@ async def test_run_collector_deduplicates_across_saved_sample_feeds(tmp_path: Pa
         encoding="utf-8",
     )
     output_path = tmp_path / "output" / "news.json"
+    fake_clock = _FakeClock()
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
         return httpx.Response(200, content=sample_xml)
 
     results = await run_collector(
         sources_path=sources_path,
         output_path=output_path,
         transport=httpx.MockTransport(handler),
+        clock=fake_clock.clock,
+        sleep_fn=fake_clock.sleep,
     )
 
     assert len(results) == 2
@@ -300,8 +322,11 @@ def test_parse_feed_missing_summary_becomes_empty_string() -> None:
 async def test_collect_feeds_isolates_failures_and_respects_enabled() -> None:
     valid_xml = (FIXTURES_DIR / "rss_valid.xml").read_bytes()
     malformed_xml = (FIXTURES_DIR / "rss_malformed.xml").read_bytes()
+    fake_clock = _FakeClock()
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
         url = str(request.url)
         if url == "https://good.example.com/rss.xml":
             return httpx.Response(200, content=valid_xml)
@@ -326,14 +351,20 @@ async def test_collect_feeds_isolates_failures_and_respects_enabled() -> None:
         timeout_seconds=2.0,
         max_concurrency=3,
         transport=httpx.MockTransport(handler),
+        clock=fake_clock.clock,
+        sleep_fn=fake_clock.sleep,
     )
 
     assert len(results) == 4
     by_name = {result.source_name: result for result in results}
     assert by_name["Good Feed"].ok is True
+    assert by_name["Good Feed"].status == "allowed"
     assert len(by_name["Good Feed"].articles) == 2
+    assert by_name["Slow Feed"].status == "failed"
     assert by_name["Slow Feed"].error == "Request timed out"
+    assert by_name["Error Feed"].status == "failed"
     assert by_name["Error Feed"].error == "HTTP 503"
+    assert by_name["Malformed Feed"].status == "failed"
     assert by_name["Malformed Feed"].error is not None
     assert "Malformed feed XML" in by_name["Malformed Feed"].error
 
@@ -341,6 +372,7 @@ async def test_collect_feeds_isolates_failures_and_respects_enabled() -> None:
 async def test_run_collector_writes_utf8_news_json(tmp_path: Path) -> None:
     hindi_xml = (FIXTURES_DIR / "rss_hindi.xml").read_bytes()
     valid_xml = (FIXTURES_DIR / "rss_valid.xml").read_bytes()
+    fake_clock = _FakeClock()
 
     sources_path = tmp_path / "sources.json"
     sources_path.write_text(
@@ -356,6 +388,8 @@ async def test_run_collector_writes_utf8_news_json(tmp_path: Path) -> None:
     output_path = tmp_path / "output" / "news.json"
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404)
         if str(request.url) == "https://hindi.example.org/rss.xml":
             return httpx.Response(200, content=hindi_xml)
         if str(request.url) == "https://good.example.com/rss.xml":
@@ -366,6 +400,8 @@ async def test_run_collector_writes_utf8_news_json(tmp_path: Path) -> None:
         sources_path=sources_path,
         output_path=output_path,
         transport=httpx.MockTransport(handler),
+        clock=fake_clock.clock,
+        sleep_fn=fake_clock.sleep,
     )
 
     assert len(results) == 3
@@ -378,3 +414,224 @@ async def test_run_collector_writes_utf8_news_json(tmp_path: Path) -> None:
     assert len(saved) == 4
     assert set(saved[0].keys()) == {"title", "link", "source", "published_at", "summary"}
     assert saved[1]["published_at"] is None
+
+
+def test_parse_robots_txt_supports_wildcards_and_end_anchors() -> None:
+    content = (
+        "User-agent: *\n"
+        "Allow: /feed$\n"
+        "Disallow: /private/*\n"
+        "Disallow: /*?*\n"
+        "Disallow: /the-highlight$\n"
+        "Crawl-delay: 2\n"
+    )
+    ruleset = parse_robots_txt(content, DEFAULT_USER_AGENT)
+    assert ruleset.crawl_delay == 2.0
+    assert ruleset.can_fetch("https://example.com/feed") is True
+    assert ruleset.can_fetch("https://example.com/feed?utm_source=x") is False
+    assert ruleset.can_fetch("https://example.com/private/rss.xml") is False
+    assert ruleset.can_fetch("https://example.com/the-highlight") is False
+    assert ruleset.can_fetch("https://example.com/the-highlight/rss") is True
+
+
+async def test_robots_txt_rules_404_5xx_timeout_disallow_and_user_agent() -> None:
+    valid_xml = (FIXTURES_DIR / "rss_valid.xml").read_bytes()
+    fake_clock = _FakeClock()
+    seen_requests: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append((str(request.url), request.headers.get("user-agent", "")))
+        host = request.url.host
+        path = request.url.path
+
+        if host == "disallowed.example.com":
+            if path == "/robots.txt":
+                return httpx.Response(200, text="User-agent: *\nDisallow: /rss.xml\n")
+            raise AssertionError("Disallowed feed should never be requested")
+
+        if host == "missingrobots.example.com":
+            if path == "/robots.txt":
+                return httpx.Response(404)
+            return httpx.Response(200, content=valid_xml)
+
+        if host == "servererr.example.com":
+            if path == "/robots.txt":
+                return httpx.Response(503)
+            raise AssertionError("Feed should be skipped when robots.txt returns 5xx")
+
+        if host == "timeoutrobots.example.com":
+            if path == "/robots.txt":
+                raise httpx.ReadTimeout("robots timeout", request=request)
+            raise AssertionError("Feed should be skipped when robots.txt times out")
+
+        return httpx.Response(404)
+
+    sources = [
+        _source("Disallowed", "https://disallowed.example.com/rss.xml"),
+        _source("Missing Robots", "https://missingrobots.example.com/rss.xml"),
+        _source("Server Err Robots", "https://servererr.example.com/rss.xml"),
+        _source("Timeout Robots", "https://timeoutrobots.example.com/rss.xml"),
+    ]
+
+    results = await collect_feeds(
+        sources,
+        site_delay_seconds=1.5,
+        transport=httpx.MockTransport(handler),
+        clock=fake_clock.clock,
+        sleep_fn=fake_clock.sleep,
+    )
+
+    by_name = {r.source_name: r for r in results}
+    assert by_name["Disallowed"].status == "skipped"
+    assert by_name["Disallowed"].error == "Disallowed by robots.txt"
+
+    assert by_name["Missing Robots"].status == "allowed"
+    assert by_name["Missing Robots"].robots_note == "robots.txt 404 (allowed)"
+    assert len(by_name["Missing Robots"].articles) == 2
+
+    assert by_name["Server Err Robots"].status == "skipped"
+    assert "HTTP 503" in (by_name["Server Err Robots"].error or "")
+
+    assert by_name["Timeout Robots"].status == "skipped"
+    assert by_name["Timeout Robots"].error == "robots.txt check timed out"
+
+    assert seen_requests
+    assert all("news-aggregator" in ua for _, ua in seen_requests)
+    assert all(ua == DEFAULT_USER_AGENT for _, ua in seen_requests)
+
+
+async def test_robots_cached_per_site_and_pauses_respect_crawl_delay() -> None:
+    valid_xml = (FIXTURES_DIR / "rss_valid.xml").read_bytes()
+    fake_clock = _FakeClock()
+    request_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        request_urls.append(str(request.url))
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nCrawl-delay: 4\nAllow: /\n")
+        return httpx.Response(200, content=valid_xml)
+
+    sources = [
+        _source("Feed 1", "https://shared.example.com/feed1.xml"),
+        _source("Feed 2", "https://shared.example.com/feed2.xml"),
+    ]
+
+    results = await collect_feeds(
+        sources,
+        site_delay_seconds=1.0,
+        transport=httpx.MockTransport(handler),
+        clock=fake_clock.clock,
+        sleep_fn=fake_clock.sleep,
+    )
+
+    assert all(r.status == "allowed" for r in results)
+    # Only ONE robots.txt fetch for both feeds on the same site.
+    assert request_urls.count("https://shared.example.com/robots.txt") == 1
+    assert len(request_urls) == 3
+    # Pause after robots.txt (uses Crawl-delay=4) and pause between feed1 and feed2 (4s).
+    assert fake_clock.sleeps == [4.0, 4.0]
+
+
+async def test_configurable_site_delay_used_when_no_crawl_delay() -> None:
+    valid_xml = (FIXTURES_DIR / "rss_valid.xml").read_bytes()
+    fake_clock = _FakeClock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        return httpx.Response(200, content=valid_xml)
+
+    results = await collect_feeds(
+        [_source("Single", "https://delay.example.com/rss.xml")],
+        site_delay_seconds=2.5,
+        transport=httpx.MockTransport(handler),
+        clock=fake_clock.clock,
+        sleep_fn=fake_clock.sleep,
+    )
+
+    assert results[0].status == "allowed"
+    assert fake_clock.sleeps == [2.5]
+
+
+async def test_redirects_for_robots_and_cross_host_feeds_check_target_robots() -> None:
+    valid_xml = (FIXTURES_DIR / "rss_valid.xml").read_bytes()
+    fake_clock = _FakeClock()
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested.append(url)
+        host = request.url.host
+        path = request.url.path
+
+        # 1. robots.txt redirect (1 hop) on origin-a.example.com
+        if url == "https://origin-a.example.com/robots.txt":
+            return httpx.Response(
+                301,
+                headers={"Location": "https://origin-a.example.com/static/robots.txt"},
+            )
+        if url == "https://origin-a.example.com/static/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+
+        # 2. Allowed feed redirects cross-host -> allowed-target.example.com
+        if url == "https://origin-a.example.com/feed-ok":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://allowed-target.example.com/rss.xml"},
+            )
+        if host == "allowed-target.example.com" and path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        if url == "https://allowed-target.example.com/rss.xml":
+            return httpx.Response(200, content=valid_xml)
+
+        # 3. Cross-host redirect to disallowed target -> must NOT fetch target feed!
+        if url == "https://origin-a.example.com/feed-blocked":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://blocked-target.example.com/private.xml"},
+            )
+        if host == "blocked-target.example.com" and path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nDisallow: /private.xml\n")
+        if url == "https://blocked-target.example.com/private.xml":
+            raise AssertionError("Must check target host robots.txt before requesting feed")
+
+        # 4. Feed exceeding redirect limit (>5) fails cleanly
+        if host == "loop.example.com" and path == "/robots.txt":
+            return httpx.Response(404)
+        if host == "loop.example.com" and path.startswith("/hop"):
+            step = int(path.removeprefix("/hop"))
+            next_hop = f"https://loop.example.com/hop{step + 1}"
+            return httpx.Response(302, headers={"Location": next_hop})
+
+        return httpx.Response(404)
+
+    sources = [
+        _source("Redirect Allowed", "https://origin-a.example.com/feed-ok"),
+        _source("Redirect Blocked", "https://origin-a.example.com/feed-blocked"),
+        _source("Redirect Loop", "https://loop.example.com/hop0"),
+    ]
+
+    results = await collect_feeds(
+        sources,
+        site_delay_seconds=0.5,
+        max_redirects=5,
+        transport=httpx.MockTransport(handler),
+        clock=fake_clock.clock,
+        sleep_fn=fake_clock.sleep,
+    )
+
+    by_name = {r.source_name: r for r in results}
+    assert by_name["Redirect Allowed"].status == "allowed"
+    assert len(by_name["Redirect Allowed"].articles) == 2
+    assert "https://allowed-target.example.com/robots.txt" in requested
+    assert requested.index("https://allowed-target.example.com/robots.txt") < requested.index(
+        "https://allowed-target.example.com/rss.xml"
+    )
+
+    assert by_name["Redirect Blocked"].status == "skipped"
+    assert by_name["Redirect Blocked"].error == "Disallowed by robots.txt"
+    assert "https://blocked-target.example.com/robots.txt" in requested
+    assert "https://blocked-target.example.com/private.xml" not in requested
+
+    assert by_name["Redirect Loop"].status == "failed"
+    assert "Exceeded 5 redirects" in (by_name["Redirect Loop"].error or "")
