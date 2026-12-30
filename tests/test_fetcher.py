@@ -215,3 +215,50 @@ def test_parse_feed_entries_falls_back_to_atom_content_and_truncates() -> None:
     assert len(articles[0].summary) <= 40
     assert articles[0].summary.endswith("...")
     assert articles[0].published_at == datetime(2026, 12, 28, 6, 0, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "boilerplate",
+    [
+        "<a href='https://news.ycombinator.com/item?id=1'>Comments</a>",
+        "Read more...",
+        "Continue Reading",
+        "comments",
+    ],
+)
+def test_parse_feed_entries_clears_boilerplate_only_summary(boilerplate: str) -> None:
+    rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>Boilerplate Feed</title>
+        <item>
+          <title>Meaningful Headline</title>
+          <link>https://example.org/story</link>
+          <description><![CDATA[{boilerplate}]]></description>
+        </item>
+      </channel>
+    </rss>"""
+    src = _source("HN", "https://example.org/rss")
+
+    articles = parse_feed_entries(rss_xml, src)
+    assert len(articles) == 1
+    assert articles[0].summary == ""
+
+
+def test_parse_feed_entries_keeps_non_boilerplate_summary_mentioning_comments() -> None:
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>Normal Feed</title>
+        <item>
+          <title>Real Summary</title>
+          <link>https://example.org/story2</link>
+          <description>Comments from engineers highlighted faster startup times.</description>
+        </item>
+      </channel>
+    </rss>"""
+    src = _source("Tech", "https://example.org/rss")
+
+    articles = parse_feed_entries(rss_xml, src)
+    assert len(articles) == 1
+    assert articles[0].summary == "Comments from engineers highlighted faster startup times."

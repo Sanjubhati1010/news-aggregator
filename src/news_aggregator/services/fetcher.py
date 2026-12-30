@@ -29,6 +29,18 @@ _BLOCK_HTML_TAGS = frozenset(
 )
 _ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
 _UNCLOSED_TAG_RE = re.compile(r"</?[a-zA-Z!][^>]*$")
+_BOILERPLATE_SUMMARIES = frozenset(
+    {
+        "comments",
+        "comment",
+        "read more",
+        "continue reading",
+        "view comments",
+        "discuss",
+        "link",
+        "more",
+    }
+)
 
 
 class FetchedArticle(BaseModel):
@@ -190,6 +202,14 @@ def _extract_raw_summary(entry: Any) -> str:
     return ""
 
 
+def _strip_boilerplate_summary(text: str) -> str:
+    """Return empty string when a summary contains only generic link boilerplate."""
+    normalized = text.strip().rstrip(".…!:").strip().lower()
+    if normalized in _BOILERPLATE_SUMMARIES:
+        return ""
+    return text
+
+
 def parse_feed_entries(
     raw_content: str | bytes,
     source: FeedSource,
@@ -214,7 +234,7 @@ def parse_feed_entries(
             continue
 
         raw_summary = _extract_raw_summary(entry)
-        cleaned_summary = sanitize_text(raw_summary)
+        cleaned_summary = _strip_boilerplate_summary(sanitize_text(raw_summary))
         short_summary = truncate_summary(cleaned_summary, summary_max_length)
 
         articles.append(

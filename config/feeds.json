@@ -30,8 +30,8 @@
     "enabled": true
   },
   {
-    "name": "NASA Breaking News",
-    "url": "https://www.nasa.gov/rss/dyn/breaking_news.rss",
+    "name": "NASA News",
+    "url": "https://www.nasa.gov/centers-and-facilities/hq/feed/",
     "category": "science",
     "enabled": true
   }
