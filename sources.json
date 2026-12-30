@@ -1,0 +1,44 @@
+[
+  {
+    "name": "YourStory",
+    "url": "https://yourstory.com/feed",
+    "category": "startups",
+    "enabled": true
+  },
+  {
+    "name": "Inc42",
+    "url": "https://inc42.com/feed/",
+    "category": "startups",
+    "enabled": true
+  },
+  {
+    "name": "Entrackr",
+    "url": "https://entrackr.com/rss",
+    "category": "startups",
+    "enabled": true
+  },
+  {
+    "name": "TechCrunch",
+    "url": "https://techcrunch.com/feed/",
+    "category": "technology",
+    "enabled": true
+  },
+  {
+    "name": "The Verge",
+    "url": "https://www.theverge.com/rss/index.xml",
+    "category": "technology",
+    "enabled": true
+  },
+  {
+    "name": "BBC News",
+    "url": "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "category": "world",
+    "enabled": true
+  },
+  {
+    "name": "BBC Hindi",
+    "url": "https://feeds.bbci.co.uk/hindi/rss.xml",
+    "category": "india",
+    "enabled": true
+  }
+]
