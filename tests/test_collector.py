@@ -2,26 +2,35 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import unicodedata
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 import pytest
 
 from collector import (
+    DEFAULT_INTERVAL_SECONDS,
     DEFAULT_USER_AGENT,
+    Article,
     FeedSource,
     collect_feeds,
     deduplicate_articles,
     load_sources,
+    main,
     normalize_article_url,
+    parse_args,
     parse_feed,
     parse_feed_with_stats,
     parse_published_at,
     parse_robots_txt,
     run_collector,
+    run_loop,
     sanitize_text,
+    save_news,
+    sort_articles,
     truncate_summary,
 )
 
@@ -413,7 +422,12 @@ async def test_run_collector_writes_utf8_news_json(tmp_path: Path) -> None:
     saved = json.loads(raw_text)
     assert len(saved) == 4
     assert set(saved[0].keys()) == {"title", "link", "source", "published_at", "summary"}
-    assert saved[1]["published_at"] is None
+    assert [item["published_at"] for item in saved] == [
+        "2026-12-28T04:24:18Z",
+        "2026-12-21T10:30:00Z",
+        "2026-12-20T08:00:00Z",
+        None,
+    ]
 
 
 def test_parse_robots_txt_supports_wildcards_and_end_anchors() -> None:
@@ -635,3 +649,247 @@ async def test_redirects_for_robots_and_cross_host_feeds_check_target_robots() -
 
     assert by_name["Redirect Loop"].status == "failed"
     assert "Exceeded 5 redirects" in (by_name["Redirect Loop"].error or "")
+
+
+def test_sort_articles_newest_first_with_undated_last() -> None:
+    hindi_articles = parse_feed(
+        (FIXTURES_DIR / "rss_hindi.xml").read_bytes(),
+        _source("Hindi", "https://hindi.example.org/rss.xml"),
+    )
+    rss_articles = parse_feed(
+        (FIXTURES_DIR / "rss_valid.xml").read_bytes(),
+        _source("Tech", "https://example.com/rss.xml"),
+    )
+    atom_articles = parse_feed(
+        (FIXTURES_DIR / "atom_valid.xml").read_bytes(),
+        _source("Science", "https://science.example.org/atom.xml"),
+    )
+    extra_undated = Article(
+        title="Second Undated",
+        link="https://example.com/undated-2",
+        source="Tech",
+        published_at=None,
+        summary="",
+    )
+
+    # Mix undated and older articles ahead of newer ones.
+    mixed = [rss_articles[1], hindi_articles[1], atom_articles[0], extra_undated, hindi_articles[0]]
+    ordered = sort_articles(mixed)
+
+    assert [a.published_at for a in ordered] == [
+        "2026-12-28T04:24:18Z",
+        "2026-12-22T11:45:00Z",
+        "2026-12-20T08:00:00Z",
+        None,
+        None,
+    ]
+    assert ordered[3].title == "लाइव अपडेट: मौसम की जानकारी"
+    assert ordered[4].title == "Second Undated"
+
+
+def test_save_news_atomic_replace_leaves_no_temp_files(tmp_path: Path) -> None:
+    out_file = tmp_path / "output" / "news.json"
+    first = [
+        Article(
+            title="Old",
+            link="https://example.com/old",
+            source="S",
+            published_at=None,
+            summary="",
+        )
+    ]
+    second = [
+        Article(
+            title="नई खबर",
+            link="https://example.com/new",
+            source="S",
+            published_at="2026-12-30T10:00:00Z",
+            summary="Summary",
+        )
+    ]
+
+    save_news(first, out_file)
+    save_news(second, out_file)
+
+    leftover_files = [p.name for p in out_file.parent.iterdir()]
+    assert leftover_files == ["news.json"]
+    loaded = json.loads(out_file.read_text(encoding="utf-8"))
+    assert len(loaded) == 1
+    assert loaded[0]["title"] == "नई खबर"
+
+
+async def test_run_collector_keeps_existing_file_when_all_feeds_fail_or_skipped(
+    tmp_path: Path,
+) -> None:
+    sources_path = tmp_path / "sources.json"
+    sources_path.write_text(
+        json.dumps(
+            [
+                {"name": "Blocked", "url": "https://blocked.example.com/rss.xml", "enabled": True},
+                {"name": "Down", "url": "https://down.example.com/rss.xml", "enabled": True},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    output_path = tmp_path / "output" / "news.json"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    previous_content = '[{"title": "Previous Item"}]\n'
+    output_path.write_text(previous_content, encoding="utf-8")
+
+    fake_clock = _FakeClock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "blocked.example.com" and request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nDisallow: /\n")
+        return httpx.Response(500)
+
+    results = await run_collector(
+        sources_path=sources_path,
+        output_path=output_path,
+        transport=httpx.MockTransport(handler),
+        clock=fake_clock.clock,
+        sleep_fn=fake_clock.sleep,
+    )
+
+    assert [r.status for r in results] == ["skipped", "skipped"]
+    assert output_path.read_text(encoding="utf-8") == previous_content
+
+
+async def test_run_collector_keeps_existing_file_when_feeds_succeed_but_empty(
+    tmp_path: Path,
+) -> None:
+    sources_path = tmp_path / "sources.json"
+    sources_path.write_text(
+        json.dumps(
+            [{"name": "Empty", "url": "https://empty.example.com/rss.xml", "enabled": True}]
+        ),
+        encoding="utf-8",
+    )
+    output_path = tmp_path / "output" / "news.json"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    previous_content = '[{"title": "Keep Me"}]\n'
+    output_path.write_text(previous_content, encoding="utf-8")
+
+    empty_rss = (
+        b'<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>'
+    )
+    fake_clock = _FakeClock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404)
+        return httpx.Response(200, content=empty_rss)
+
+    results = await run_collector(
+        sources_path=sources_path,
+        output_path=output_path,
+        transport=httpx.MockTransport(handler),
+        clock=fake_clock.clock,
+        sleep_fn=fake_clock.sleep,
+    )
+
+    assert results[0].status == "allowed"
+    assert results[0].articles == []
+    assert output_path.read_text(encoding="utf-8") == previous_content
+
+
+async def test_run_loop_survives_failed_run_waits_interval_and_rechecks_robots(
+    tmp_path: Path,
+) -> None:
+    valid_xml = (FIXTURES_DIR / "rss_valid.xml").read_bytes()
+    sources_path = tmp_path / "sources.json"
+    sources_path.write_text(
+        json.dumps([{"name": "Tech", "url": "https://site.example.com/rss.xml", "enabled": True}]),
+        encoding="utf-8",
+    )
+    output_path = tmp_path / "output" / "news.json"
+
+    fake_clock = _FakeClock()
+    loop_sleeps: list[float] = []
+    robots_calls = 0
+    attempt = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal robots_calls
+        if request.url.path == "/robots.txt":
+            robots_calls += 1
+            if robots_calls == 1:
+                return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+            # Robots policy changed by the next 30-minute run; must be obeyed, not cached.
+            return httpx.Response(200, text="User-agent: *\nDisallow: /rss.xml\n")
+        return httpx.Response(200, content=valid_xml)
+
+    async def fake_run():
+        nonlocal attempt
+        attempt += 1
+        if attempt == 1:
+            raise RuntimeError("Transient error on first run")
+        return await run_collector(
+            sources_path=sources_path,
+            output_path=output_path,
+            site_delay_seconds=0.0,
+            transport=httpx.MockTransport(handler),
+            clock=fake_clock.clock,
+            sleep_fn=fake_clock.sleep,
+        )
+
+    async def fake_loop_sleep(seconds: float) -> None:
+        loop_sleeps.append(seconds)
+
+    completed = await run_loop(
+        interval_seconds=DEFAULT_INTERVAL_SECONDS,
+        max_runs=3,
+        run_fn=fake_run,
+        sleep_fn=fake_loop_sleep,
+        output_path=output_path,
+    )
+
+    assert completed == 3
+    assert loop_sleeps == [1800, 1800]
+    assert robots_calls == 2
+    saved = json.loads(output_path.read_text(encoding="utf-8"))
+    # Run 2 wrote 2 sorted items; Run 3 saw Disallow in fresh robots.txt and kept Run 2's file.
+    assert len(saved) == 2
+    assert saved[0]["published_at"] == "2026-12-21T10:30:00Z"
+
+
+async def test_run_loop_once_and_clean_cancellation() -> None:
+    loop_sleeps: list[float] = []
+    calls = 0
+
+    async def fake_run():
+        nonlocal calls
+        calls += 1
+        return []
+
+    async def fake_sleep(seconds: float) -> None:
+        loop_sleeps.append(seconds)
+
+    runs = await run_loop(once=True, run_fn=fake_run, sleep_fn=fake_sleep)
+    assert runs == 1
+    assert calls == 1
+    assert loop_sleeps == []
+
+    async def cancelling_sleep(seconds: float) -> None:
+        raise asyncio.CancelledError
+
+    runs_cancelled = await run_loop(once=False, run_fn=fake_run, sleep_fn=cancelling_sleep)
+    assert runs_cancelled == 1
+    assert calls == 2
+
+
+def test_parse_args_and_ctrl_c_clean_exit() -> None:
+    default_args = parse_args([])
+    assert default_args.once is False
+    assert default_args.interval == 1800
+
+    once_args = parse_args(["--once", "--interval", "60"])
+    assert once_args.once is True
+    assert once_args.interval == 60
+
+    def _raise_ctrl_c(coro):
+        coro.close()
+        raise KeyboardInterrupt
+
+    with patch("collector.asyncio.run", side_effect=_raise_ctrl_c):
+        assert main([]) == 0

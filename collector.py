@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import html
 import json
@@ -9,6 +10,7 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import time
 import unicodedata
 from calendar import timegm
@@ -32,6 +34,7 @@ DEFAULT_TIMEOUT_SECONDS = float(os.getenv("FETCH_TIMEOUT_SECONDS", "10.0"))
 DEFAULT_MAX_CONCURRENCY = int(os.getenv("FETCH_MAX_CONCURRENCY", "5"))
 DEFAULT_SUMMARY_MAX_LENGTH = int(os.getenv("SUMMARY_MAX_LENGTH", "280"))
 DEFAULT_SITE_DELAY_SECONDS = float(os.getenv("SITE_DELAY_SECONDS", "1.0"))
+DEFAULT_INTERVAL_SECONDS = int(os.getenv("RUN_INTERVAL_SECONDS", str(30 * 60)))
 DEFAULT_MAX_REDIRECTS = 5
 DEFAULT_USER_AGENT = os.getenv(
     "USER_AGENT",
@@ -833,14 +836,52 @@ async def collect_feeds(
         return list(await asyncio.gather(*(_run_one(source) for source in enabled)))
 
 
+def sort_articles(articles: list[Article]) -> list[Article]:
+    """Sort articles newest-first by published_at, placing undated items last."""
+
+    def _sort_key(item: tuple[int, Article]) -> tuple[int, float, int]:
+        index, article = item
+        if article.published_at is None:
+            return (1, 0.0, index)
+        try:
+            dt = datetime.fromisoformat(article.published_at.replace("Z", "+00:00"))
+            return (0, -dt.timestamp(), index)
+        except ValueError:
+            return (1, 0.0, index)
+
+    return [article for _, article in sorted(enumerate(articles), key=_sort_key)]
+
+
 def save_news(articles: list[Article], output_path: Path) -> None:
-    """Write collected articles to a UTF-8 JSON file."""
+    """Write collected articles to a temp file and atomically replace output_path."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = [asdict(article) for article in articles]
-    output_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    payload = json.dumps([asdict(article) for article in articles], ensure_ascii=False, indent=2)
+    tmp_path: Path | None = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=output_path.parent,
+            prefix=f".{output_path.stem}-",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(payload + "\n")
+            tmp_file.flush()
+        os.replace(tmp_path, output_path)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _prepare_output_articles(results: list[FeedResult]) -> tuple[list[Article], int]:
+    """Combine, deduplicate, and sort articles from allowed feeds."""
+    all_articles = [article for result in results for article in result.articles]
+    unique_articles, cross_feed_dupes = deduplicate_articles(all_articles)
+    return sort_articles(unique_articles), cross_feed_dupes
 
 
 async def run_collector(
@@ -857,7 +898,7 @@ async def run_collector(
     clock: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> list[FeedResult]:
-    """Load sources, collect feeds, and save all articles to output_path."""
+    """Load sources, check fresh robots.txt, collect feeds, and safely save output_path."""
     sources = load_sources(sources_path)
     results = await collect_feeds(
         sources,
@@ -871,25 +912,25 @@ async def run_collector(
         clock=clock,
         sleep_fn=sleep_fn,
     )
-    all_articles = [article for result in results for article in result.articles]
-    unique_articles, _ = deduplicate_articles(all_articles)
-    save_news(unique_articles, output_path)
+    sorted_articles, _ = _prepare_output_articles(results)
+    has_successful_feed = any(result.ok for result in results)
+
+    if not has_successful_feed or not sorted_articles:
+        logger.warning(
+            "No articles saved (successful_feeds=%s, articles=%d); keeping existing %s",
+            has_successful_feed,
+            len(sorted_articles),
+            output_path.as_posix(),
+        )
+        return results
+
+    save_news(sorted_articles, output_path)
     return results
 
 
-def main() -> None:
-    """CLI entrypoint for collecting feeds and printing a summary."""
-    logging.basicConfig(
-        level=os.getenv("LOG_LEVEL", "INFO").upper(),
-        format="%(levelname)s: %(message)s",
-    )
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
-
-    results = asyncio.run(run_collector())
-    saved_articles = json.loads(DEFAULT_OUTPUT_PATH.read_text(encoding="utf-8"))
-    raw_total = sum(len(result.articles) for result in results)
-    cross_feed_dupes = raw_total - len(saved_articles)
+def print_summary(results: list[FeedResult], output_path: Path = DEFAULT_OUTPUT_PATH) -> None:
+    """Print per-feed status and overall article counts."""
+    sorted_articles, cross_feed_dupes = _prepare_output_articles(results)
     total_cleaned = sum(result.links_cleaned for result in results)
     total_skipped = sum(result.skipped_items for result in results)
     total_feed_dupes = sum(result.duplicates_removed for result in results)
@@ -908,12 +949,89 @@ def main() -> None:
     skipped_count = sum(1 for result in results if result.status == "skipped")
     failed_count = sum(1 for result in results if result.status == "failed")
     print(f"\nFeeds: allowed={allowed_count}, skipped={skipped_count}, failed={failed_count}")
-    print(
-        f"Saved {len(saved_articles)} unique articles to {DEFAULT_OUTPUT_PATH.as_posix()} "
-        f"(links_cleaned={total_cleaned}, skipped={total_skipped}, "
-        f"duplicates_removed={total_feed_dupes + cross_feed_dupes})"
+
+    if any(result.ok for result in results) and sorted_articles:
+        print(
+            f"Saved {len(sorted_articles)} unique articles to {output_path.as_posix()} "
+            f"(links_cleaned={total_cleaned}, skipped={total_skipped}, "
+            f"duplicates_removed={total_feed_dupes + cross_feed_dupes})"
+        )
+    else:
+        print(f"Kept existing {output_path.as_posix()} (no articles collected from allowed feeds).")
+
+
+async def run_loop(
+    *,
+    interval_seconds: float = DEFAULT_INTERVAL_SECONDS,
+    once: bool = False,
+    max_runs: int | None = None,
+    run_fn: Callable[[], Awaitable[list[FeedResult]]] | None = None,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    output_path: Path = DEFAULT_OUTPUT_PATH,
+) -> int:
+    """Run the collector once or every interval_seconds until cancelled or max_runs."""
+    execute = run_fn if run_fn is not None else (lambda: run_collector(output_path=output_path))
+    runs_completed = 0
+
+    try:
+        while True:
+            runs_completed += 1
+            try:
+                results = await execute()
+                print_summary(results, output_path=output_path)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("Collection run %d failed: %s", runs_completed, exc)
+                print(f"Run {runs_completed} failed: {exc}")
+
+            if once or (max_runs is not None and runs_completed >= max_runs):
+                break
+
+            logger.info("Sleeping %.0f seconds before next collection run", interval_seconds)
+            await sleep_fn(max(0.0, interval_seconds))
+    except asyncio.CancelledError:
+        logger.info("Collector loop cancelled; exiting cleanly.")
+
+    return runs_completed
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse command-line options for the collector."""
+    parser = argparse.ArgumentParser(description="RSS/Atom news collector")
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single collection pass and exit.",
     )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=DEFAULT_INTERVAL_SECONDS,
+        help="Seconds to wait between loop runs (default: 1800 / 30 minutes).",
+    )
+    args = parser.parse_args(argv)
+    if args.interval < 0:
+        parser.error("--interval must be non-negative")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for single or recurring feed collection."""
+    args = parse_args(argv)
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO").upper(),
+        format="%(levelname)s: %(message)s",
+    )
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
+    try:
+        asyncio.run(run_loop(interval_seconds=args.interval, once=args.once))
+    except KeyboardInterrupt:
+        print("\nCollector stopped cleanly.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
